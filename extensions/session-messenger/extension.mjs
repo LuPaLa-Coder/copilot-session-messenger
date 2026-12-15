@@ -1,5 +1,11 @@
 import { joinSession } from "@github/copilot-sdk/extension";
-import { limits, startPeer } from "./messenger-core.mjs";
+import {
+  createDeliveryQueue,
+  createSmsController,
+  extractAssistantContent,
+  fitReply,
+  startPeer,
+} from "./messenger-core.mjs";
 
 const sessionId = process.env.SESSION_ID;
 if (!sessionId) {
@@ -14,9 +20,16 @@ process.on("unhandledRejection", (error) => {
 
 let peer;
 let session;
-let deliveryQueue = Promise.resolve();
-const queueState = { pending: 0, current: null, startedAt: 0 };
-const createdSessions = new Map();
+const deliveries = createDeliveryQueue();
+const sms = createSmsController({
+  getPeer: () => requirePeer(),
+  log: (text) => session.log(text),
+  management: {
+    create: (request) => session.rpc.management.create(request),
+    close: (request) => session.rpc.management.close(request),
+  },
+  queueState: deliveries.state,
+});
 
 function requirePeer() {
   if (!peer) throw new Error("Session messenger is still starting.");
@@ -25,37 +38,6 @@ function requirePeer() {
 
 function json(value) {
   return JSON.stringify(value, null, 2);
-}
-
-function extractAssistantContent(response) {
-  const content = response?.data?.content ?? response?.content;
-  if (typeof content === "string") return content.trim();
-  if (!Array.isArray(content)) return "";
-
-  return content
-    .map((part) => {
-      if (typeof part === "string") return part;
-      if (typeof part?.text === "string") return part.text;
-      if (typeof part?.content === "string") return part.content;
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-}
-
-function fitReply(message) {
-  const suffix = "\n\n[Reply truncated by Session Messenger]";
-  if (Buffer.byteLength(message, "utf8") <= limits.maxMessageBytes) return message;
-
-  let end = Math.min(message.length, limits.maxMessageBytes - Buffer.byteLength(suffix, "utf8"));
-  while (
-    end > 0 &&
-    Buffer.byteLength(`${message.slice(0, end)}${suffix}`, "utf8") > limits.maxMessageBytes
-  ) {
-    end -= 1;
-  }
-  return `${message.slice(0, end)}${suffix}`;
 }
 
 async function sendAutomaticReply(original, content) {
@@ -71,16 +53,6 @@ async function sendAutomaticReply(original, content) {
 
 function enqueueDelivery(message) {
   const deliver = async () => {
-    queueState.current = `${message.from.alias} (${message.id.slice(0, 8)})`;
-    queueState.startedAt = Date.now();
-    try {
-      await deliverNow();
-    } finally {
-      queueState.pending -= 1;
-      queueState.current = null;
-    }
-  };
-  const deliverNow = async () => {
     const sourceId = message.from.sessionId.slice(0, 8);
     const heading =
       message.kind === "reply"
@@ -139,10 +111,7 @@ function enqueueDelivery(message) {
     }
   };
 
-  queueState.pending += 1;
-  const result = deliveryQueue.then(deliver, deliver);
-  deliveryQueue = result.catch(() => {});
-  return result;
+  return deliveries.enqueue(`${message.from.alias} (${message.id.slice(0, 8)})`, deliver);
 }
 
 const tools = [
@@ -240,189 +209,13 @@ const tools = [
   },
 ];
 
-const SMS_HELP = [
-  "Uso di /sms:",
-  "  /sms list                          sessioni attive",
-  "  /sms send <target> <messaggio>     invia (prompt, con risposta automatica)",
-  "  /sms notify <target> <messaggio>   invia solo notifica (nessuna azione dell'agente)",
-  "  /sms inbox [n]                     ultimi messaggi ricevuti (default 10)",
-  "  /sms new <nome> <compito>          crea una nuova sessione (stessa cartella) e le assegna il compito",
-  "  /sms close <nome>                  chiude una sessione creata con /sms new (cronologia conservata)",
-  "  /sms reply <id> <testo>            risponde a un messaggio dell'inbox (id o prefisso)",
-  "  /sms broadcast <messaggio>         notifica tutte le altre sessioni attive",
-  "  /sms wait <sessione> [secondi]     attende un messaggio da quella sessione (default 60)",
-  "  /sms ping <sessione>               verifica che la sessione risponda (latenza)",
-  "  /sms queue                         stato della coda di consegna",
-  "  /sms status                        identità, sessioni e coda",
-  "  /sms inbox clear                   svuota l'inbox",
-  "  /sms alias [nome]                  mostra o imposta l'alias di questa sessione",
-  "  /sms help                          questo aiuto",
-].join("\n");
-
-function formatSessions(sessions) {
-  if (sessions.length === 0) return "Nessun'altra sessione attiva.";
-  const rows = sessions.map((entry) => [
-    entry.alias,
-    entry.cwd,
-    entry.startedAt.slice(11, 16),
-  ]);
-  const header = ["Alias", "Cartella di lavoro", "Avviata (UTC)"];
-  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
-  const line = (cells) => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
-  return [line(header), line(widths.map((w) => "-".repeat(w))), ...rows.map(line)].join("\n");
-}
-
-function formatInbox(messages) {
-  if (messages.length === 0) return "Inbox vuota.";
-  return messages
-    .map((m) => {
-      const text = m.message.length > 300 ? `${m.message.slice(0, 300)}...` : m.message;
-      return `[${m.receivedAt.slice(11, 19)}Z] ${m.from.alias} (${m.kind}, ${m.delivery}): ${text}`;
-    })
-    .join("\n");
-}
-
-function formatQueue() {
-  if (!queueState.current && queueState.pending === 0) return "Coda di consegna: vuota.";
-  const running = queueState.current
-    ? `in corso: ${queueState.current} da ${Math.round((Date.now() - queueState.startedAt) / 1000)}s`
-    : "nessuna consegna in corso";
-  return `Coda di consegna: ${queueState.pending} totali, ${running}.`;
-}
-
-async function runSmsCommand(args) {
-  const text = String(args ?? "").trim();
-  const [sub = "help", ...rest] = text.split(/\s+/);
-  const afterSub = text.slice(sub.length).trim();
-
-  switch (sub.toLowerCase()) {
-    case "list":
-    case "ls":
-      return formatSessions(await requirePeer().listSessions({ includeCurrent: false }));
-    case "send":
-    case "notify": {
-      const [target] = rest;
-      const message = afterSub.slice(target?.length ?? 0).trim();
-      if (!target || !message) return `Uso: /sms ${sub} <target> <messaggio>`;
-      const delivery = sub.toLowerCase() === "notify" ? "notify" : "prompt";
-      const result = await requirePeer().sendMessage({ target, message, delivery });
-      return `Inviato a ${result.target.alias} (${delivery}), id ${result.messageId.slice(0, 8)}.`;
-    }
-    case "inbox": {
-      if (rest[0]?.toLowerCase() === "clear") {
-        return `Inbox svuotata (${await requirePeer().clearInbox()} messaggi).`;
-      }
-      const limit = Number.parseInt(rest[0], 10);
-      return formatInbox(await requirePeer().readInbox({ limit: Number.isFinite(limit) ? limit : 10 }));
-    }
-    case "new": {
-      const [name] = rest;
-      const prompt = afterSub.slice(name?.length ?? 0).trim();
-      if (!name || !prompt) return "Uso: /sms new <nome> <compito>";
-      try {
-        const created = await session.rpc.management.create({ name, prompt, cwd: process.cwd() });
-        createdSessions.set(name.toLowerCase(), created.sessionId);
-        return `Sessione '${name}' creata (${created.sessionId.slice(0, 8)}). Il compito è stato consegnato; usa /sms list per vederla.`;
-      } catch (error) {
-        throw new Error(
-          `${error?.message || String(error)} (richiede sessionManagementTools.enabled=true e sessionManagementTools.create=true)`
-        );
-      }
-    }
-    case "close": {
-      const [name] = rest;
-      if (!name) return "Uso: /sms close <nome>";
-      let id = createdSessions.get(name.toLowerCase());
-      if (!id) {
-        const sessions = await requirePeer().listSessions({ includeCurrent: false });
-        id = sessions.find((s) => s.alias.toLowerCase() === name.toLowerCase())?.sessionId;
-      }
-      if (!id) return `Nessuna sessione '${name}' trovata.`;
-      await session.rpc.management.close({ targetSessionId: id });
-      createdSessions.delete(name.toLowerCase());
-      return `Sessione '${name}' chiusa (cronologia conservata). Funziona solo per sessioni create da questa.`;
-    }
-    case "reply": {
-      const [idPrefix] = rest;
-      const text = afterSub.slice(idPrefix?.length ?? 0).trim();
-      if (!idPrefix || !text) return "Uso: /sms reply <id> <testo>";
-      const inbox = await requirePeer().readInbox({ limit: 100 });
-      const matches = inbox.filter((m) => m.id.startsWith(idPrefix));
-      if (matches.length !== 1) {
-        return matches.length ? `Id '${idPrefix}' ambiguo.` : `Nessun messaggio con id '${idPrefix}'.`;
-      }
-      const original = matches[0];
-      const result = await requirePeer().sendMessage({
-        target: original.from.sessionId,
-        message: text,
-        delivery: "notify",
-        kind: "reply",
-        replyToMessageId: original.id,
-        replyRequested: false,
-      });
-      return `Risposta inviata a ${result.target.alias}.`;
-    }
-    case "broadcast": {
-      if (!afterSub) return "Uso: /sms broadcast <messaggio>";
-      const targets = await requirePeer().listSessions({ includeCurrent: false });
-      if (targets.length === 0) return "Nessun'altra sessione attiva.";
-      const results = await Promise.allSettled(
-        targets.map((t) =>
-          requirePeer().sendMessage({ target: t.sessionId, message: afterSub, delivery: "notify" })
-        )
-      );
-      return results
-        .map((r, i) =>
-          r.status === "fulfilled"
-            ? `${targets[i].alias}: ok`
-            : `${targets[i].alias}: ${r.reason?.message || r.reason}`
-        )
-        .join("\n");
-    }
-    case "wait": {
-      const [from, seconds] = rest;
-      if (!from) return "Uso: /sms wait <sessione> [secondi]";
-      const timeoutMs = (Number.parseInt(seconds, 10) || 60) * 1000;
-      await session.log(`In attesa di un messaggio da ${from} (max ${timeoutMs / 1000}s)...`);
-      const message = await requirePeer().waitForMessage({ from, timeoutMs });
-      return message
-        ? `Da ${message.from.alias} (${message.kind}): ${message.message}`
-        : `Nessun messaggio da ${from} entro ${timeoutMs / 1000}s.`;
-    }
-    case "ping": {
-      const [target] = rest;
-      if (!target) return "Uso: /sms ping <sessione>";
-      const result = await requirePeer().ping(target);
-      return `${result.target.alias} risponde (${result.latencyMs} ms).`;
-    }
-    case "queue":
-      return formatQueue();
-    case "status": {
-      const identity = requirePeer().identity();
-      const others = await requirePeer().listSessions({ includeCurrent: false });
-      return [
-        `Alias: ${identity.alias}  (sessione ${identity.sessionId.slice(0, 8)})`,
-        `Altre sessioni attive: ${others.length}${others.length ? ` (${others.map((s) => s.alias).join(", ")})` : ""}`,
-        formatQueue(),
-      ].join("\n");
-    }
-    case "alias": {
-      if (!afterSub) return `Alias corrente: ${requirePeer().identity().alias}`;
-      const identity = await requirePeer().setAlias(afterSub);
-      return `Alias impostato a '${identity.alias}'.`;
-    }
-    default:
-      return SMS_HELP;
-  }
-}
-
 const commands = [
   {
     name: "sms",
-    description: "Messaggi tra sessioni: list, send, notify, new, close, reply, broadcast, wait, ping, queue, status, inbox, alias",
+    description: "Messaggi tra sessioni: list, send, notify, new, workers, close, reply, broadcast, wait, ping, queue, status, inbox, alias",
     handler: async ({ args }) => {
       try {
-        await session.log(await runSmsCommand(args));
+        await session.log(await sms.run(args));
       } catch (error) {
         await session.log(`/sms: ${error?.message || String(error)}`, { level: "error" });
       }

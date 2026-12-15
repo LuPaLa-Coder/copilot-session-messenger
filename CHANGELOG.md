@@ -7,9 +7,16 @@ All notable changes are documented in this file.
 ### Added
 
 - `/sms` slash command: `list`, `send`, `notify`, `new`, `close`, `reply`, `broadcast`, `wait`, `ping`, `queue`, `status`, `inbox [clear]`, `alias`.
+- `/sms new` options `--cwd` and `--worktree`, a standard worker prompt with reporting instructions, and `/sms workers`.
 - `ping` protocol request (authenticated, not stored in the inbox), `clearInbox` and `waitForMessage` in the core.
 
 ### Fixed
+
+- `/sms workers` marks a worker as reported only after a message starting with `REPORT:` (the worker prompt asks for it); progress notes no longer count.
+- `/sms new` reserves the worker name atomically (no duplicate on concurrent calls) and rolls back a freshly created worktree and branch when session creation fails; a pre-existing branch is kept.
+- Automatic reply truncation no longer splits multibyte characters.
+- `/sms` arguments (`send`, `reply`, `close`, `wait`, `ping`) accept quoted values like `/sms new`.
+- Worker prompt falls back to `send_session_message` when `session_messenger_send` is not callable.
 
 - Sends retry up to three times with backoff on transient failures (timeout, refused connection, reset), re-resolving the target's endpoint and token; retries are idempotent through the message ID.
 - Connect/response timeout raised to 5 s; registry staleness TTL raised to 90 s to tolerate stalled event loops.

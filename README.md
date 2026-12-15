@@ -113,7 +113,8 @@ The extension registers `/sms` for direct use from the prompt. Output appears in
 | `/sms list` | Other active sessions (alias, working folder, start time UTC) |
 | `/sms send <target> <message>` | Send with `prompt` delivery and automatic reply |
 | `/sms notify <target> <message>` | Send a notification only; the receiving agent does not act |
-| `/sms new <name> <task>` | Create a separate session in the current folder and give it a task |
+| `/sms new <name> [--cwd <path>] [--worktree] <task>` | Create a worker session and give it a task. `--cwd` targets another project; `--worktree` isolates it in a git worktree (`<repo>.worktrees/<name>`, branch `sms/<name>`) |
+| `/sms workers` | Workers created by this session: state, branch, last message, folder |
 | `/sms close <name>` | Close a session created with `/sms new`; history is preserved |
 | `/sms reply <id> <text>` | Reply to an inbox message (id or unique prefix) |
 | `/sms broadcast <message>` | Notify every other active session |
@@ -126,6 +127,10 @@ The extension registers `/sms` for direct use from the prompt. Output appears in
 
 `/sms new` and `/sms close` use Copilot CLI's session management API and require
 `/settings sessionManagementTools.enabled on` (`create` and `close` are on by default).
+A `--cwd` different from the current folder must already be trusted by Copilot CLI. Workers receive a
+standard prompt naming the coordinator and are asked to send one final report with
+`session_messenger_send` (delivery `notify`), starting the message with `REPORT:`; `/sms workers`
+shows "ha riferito" only after such a message.
 `/sms ping` needs the target to run the same extension version.
 
 ## Data and state

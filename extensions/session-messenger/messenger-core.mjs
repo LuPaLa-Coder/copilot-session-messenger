@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -698,3 +699,402 @@ export const limits = {
   maxMessageBytes: MAX_MESSAGE_BYTES,
   maxWireBytes: MAX_WIRE_BYTES,
 };
+
+const WORKER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+
+// Splits the first token (plain or quoted) from the rest of a command line.
+export function takeToken(text) {
+  const input = String(text ?? "").trimStart();
+  const match = /^(?:"([^"]*)"|'([^']*)'|(\S+))\s*/.exec(input);
+  if (!match) return { token: null, rest: "" };
+  return { token: match[1] ?? match[2] ?? match[3], rest: input.slice(match[0].length) };
+}
+
+// Parses "<name> [--cwd <path>] [--worktree] <task>"; options must precede the task.
+export function parseSpawnArgs(text) {
+  let { token: name, rest } = takeToken(text);
+  if (!name) throw new Error("Worker name is required.");
+  if (!WORKER_NAME.test(name)) {
+    throw new Error("Worker name must be 1-40 characters: letters, digits, '.', '_' or '-'.");
+  }
+
+  let cwd;
+  let worktree = false;
+  for (;;) {
+    if (/^--cwd(\s|$)/.test(rest)) {
+      ({ token: cwd, rest } = takeToken(rest.slice(5)));
+      if (!cwd) throw new Error("--cwd requires a path.");
+    } else if (/^--worktree(\s|$)/.test(rest)) {
+      rest = rest.slice(10).trimStart();
+      worktree = true;
+    } else break;
+  }
+  if (!rest) throw new Error("Worker task is required.");
+  return { name, cwd, worktree, task: rest };
+}
+
+export function buildWorkerPrompt({ name, task, coordinator, cwd, branch }) {
+  return [
+    `You are worker '${name}', started by coordinator session '${coordinator.alias}' (${coordinator.sessionId}).`,
+    `Working directory: ${cwd}${branch ? ` (git branch ${branch})` : ""}. Stay inside it.`,
+    "",
+    "Task:",
+    task,
+    "",
+    "When you finish, or if you are blocked, send ONE final report to the coordinator.",
+    "Start the report with the exact prefix 'REPORT:'. Earlier progress notes must not use it.",
+    `Use the session_messenger_send tool (target "${coordinator.alias}", delivery "notify"); if it is`,
+    "not callable, find it with the tool search first. If it is still unavailable, use",
+    `send_session_message with session_id "${coordinator.sessionId}".`,
+    "The report must state: what was done, files changed, tests run and their result, open issues.",
+    "Do not ask the coordinator for approval of routine steps. Ask only when blocked.",
+  ].join("\n");
+}
+
+function git(cwd, ...args) {
+  return new Promise((resolve, reject) => {
+    execFile("git", ["-C", cwd, ...args], { timeout: 30_000 }, (error, stdout, stderr) => {
+      if (error) reject(new Error((stderr || error.message).trim()));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+// Creates <repo>.worktrees/<name> on branch sms/<name> (reusing the branch if it exists).
+export async function createWorktree(cwd, name) {
+  const top = await git(cwd, "rev-parse", "--show-toplevel").catch(() => {
+    throw new Error(`'${cwd}' is not inside a git repository; --worktree needs one.`);
+  });
+  const worktree = path.join(`${top}.worktrees`, name);
+  const branch = `sms/${name}`;
+  const exists = await git(top, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).then(
+    () => true,
+    () => false
+  );
+  await fs.mkdir(path.dirname(worktree), { recursive: true });
+  await git(top, "worktree", "add", ...(exists ? [worktree, branch] : ["-b", branch, worktree]));
+  return { worktree, branch, repo: top, branchCreated: !exists };
+}
+
+// Rolls back createWorktree; a pre-existing branch is never deleted.
+export async function removeWorktree({ repo, worktree, branch, branchCreated }) {
+  await git(repo, "worktree", "remove", "--force", worktree);
+  if (branchCreated) await git(repo, "branch", "-D", branch);
+}
+
+export function extractAssistantContent(response) {
+  const content = response?.data?.content ?? response?.content;
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (typeof part?.text === "string") return part.text;
+      if (typeof part?.content === "string") return part.content;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+// Truncates on code point boundaries so multibyte characters are never split.
+export function fitReply(message, maxBytes = MAX_MESSAGE_BYTES) {
+  const suffix = "\n\n[Reply truncated by Session Messenger]";
+  if (Buffer.byteLength(message, "utf8") <= maxBytes) return message;
+
+  const budget = maxBytes - Buffer.byteLength(suffix, "utf8");
+  let kept = "";
+  let bytes = 0;
+  for (const character of message) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (bytes + size > budget) break;
+    kept += character;
+    bytes += size;
+  }
+  return `${kept}${suffix}`;
+}
+
+// Runs deliveries strictly in order; a failing task never blocks the following ones.
+export function createDeliveryQueue() {
+  let tail = Promise.resolve();
+  const state = { pending: 0, current: null, startedAt: 0 };
+  const enqueue = (label, task) => {
+    state.pending += 1;
+    const run = async () => {
+      state.current = label;
+      state.startedAt = Date.now();
+      try {
+        return await task();
+      } finally {
+        state.pending -= 1;
+        state.current = null;
+      }
+    };
+    const result = tail.then(run, run);
+    tail = result.catch(() => {});
+    return result;
+  };
+  return { enqueue, state };
+}
+
+const isReport = (message) => /^\s*REPORT:/i.test(message.message);
+
+function renderTable(header, rows) {
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const line = (cells) => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
+  return [line(header), line(widths.map((w) => "-".repeat(w))), ...rows.map(line)].join("\n");
+}
+
+export function formatSessions(sessions) {
+  if (sessions.length === 0) return "Nessun'altra sessione attiva.";
+  return renderTable(
+    ["Alias", "Cartella di lavoro", "Avviata (UTC)"],
+    sessions.map((entry) => [entry.alias, entry.cwd, entry.startedAt.slice(11, 16)])
+  );
+}
+
+export function formatInbox(messages) {
+  if (messages.length === 0) return "Inbox vuota.";
+  return messages
+    .map((m) => {
+      const text = m.message.length > 300 ? `${m.message.slice(0, 300)}...` : m.message;
+      return `[${m.receivedAt.slice(11, 19)}Z] ${m.from.alias} (${m.kind}, ${m.delivery}): ${text}`;
+    })
+    .join("\n");
+}
+
+// A worker counts as done only after a message starting with "REPORT:".
+export function formatWorkers(workers, liveSessionIds, inbox) {
+  if (workers.length === 0) return "Nessun worker creato da questa sessione.";
+  const rows = workers.map((w) => {
+    const fromWorker = inbox.filter((m) => m.from.sessionId === w.sessionId);
+    const last = fromWorker[0];
+    const state = !liveSessionIds.has(w.sessionId)
+      ? "non attivo"
+      : fromWorker.some(isReport)
+        ? "ha riferito"
+        : "in corso";
+    return [w.name, state, w.branch ?? "-", last ? last.receivedAt.slice(11, 16) : "-", w.cwd];
+  });
+  return renderTable(["Worker", "Stato", "Branch", "Ultimo msg (UTC)", "Cartella"], rows);
+}
+
+export function formatQueue(state, now = Date.now()) {
+  if (!state.current && state.pending === 0) return "Coda di consegna: vuota.";
+  const running = state.current
+    ? `in corso: ${state.current} da ${Math.round((now - state.startedAt) / 1000)}s`
+    : "nessuna consegna in corso";
+  return `Coda di consegna: ${state.pending} totali, ${running}.`;
+}
+
+export const SMS_HELP = [
+  "Uso di /sms:",
+  "  /sms list                          sessioni attive",
+  "  /sms send <target> <messaggio>     invia (prompt, con risposta automatica)",
+  "  /sms notify <target> <messaggio>   invia solo notifica (nessuna azione dell'agente)",
+  "  /sms inbox [n]                     ultimi messaggi ricevuti (default 10)",
+  "  /sms new <nome> [--cwd <percorso>] [--worktree] <compito>",
+  "                                     crea un worker (cartella corrente, altro progetto con --cwd,",
+  "                                     o git worktree dedicato con --worktree) e gli assegna il compito",
+  "  /sms workers                       stato dei worker creati da questa sessione",
+  "  /sms close <nome>                  chiude una sessione creata con /sms new (cronologia conservata)",
+  "  /sms reply <id> <testo>            risponde a un messaggio dell'inbox (id o prefisso)",
+  "  /sms broadcast <messaggio>         notifica tutte le altre sessioni attive",
+  "  /sms wait <sessione> [secondi]     attende un messaggio da quella sessione (default 60)",
+  "  /sms ping <sessione>               verifica che la sessione risponda (latenza)",
+  "  /sms queue                         stato della coda di consegna",
+  "  /sms status                        identità, sessioni e coda",
+  "  /sms inbox clear                   svuota l'inbox",
+  "  /sms alias [nome]                  mostra o imposta l'alias di questa sessione",
+  "  /sms help                          questo aiuto",
+].join("\n");
+
+const CREATE_HINT =
+  "richiede sessionManagementTools.enabled=true e sessionManagementTools.create=true; una cartella diversa dalla corrente deve essere già fidata";
+
+// Slash-command logic with the peer and the Copilot session API injected for testability.
+export function createSmsController({
+  getPeer,
+  log,
+  management,
+  cwd = () => process.cwd(),
+  queueState = { pending: 0, current: null, startedAt: 0 },
+}) {
+  const workers = new Map();
+  const reserved = new Set();
+
+  async function spawn(args) {
+    let spec;
+    try {
+      spec = parseSpawnArgs(args);
+    } catch (error) {
+      return `${error.message}\nUso: /sms new <nome> [--cwd <percorso>] [--worktree] <compito>`;
+    }
+    const key = spec.name.toLowerCase();
+    // Reserved synchronously: concurrent calls with the same name must not both pass.
+    if (workers.has(key) || reserved.has(key)) return `Esiste già un worker '${spec.name}'.`;
+    reserved.add(key);
+
+    try {
+      let workDirectory = path.resolve(spec.cwd ?? cwd());
+      let branch = null;
+      let created = null;
+      if (spec.worktree) {
+        created = await createWorktree(workDirectory, spec.name);
+        workDirectory = created.worktree;
+        branch = created.branch;
+      }
+      const prompt = buildWorkerPrompt({
+        name: spec.name,
+        task: spec.task,
+        coordinator: getPeer().identity(),
+        cwd: workDirectory,
+        branch,
+      });
+
+      let session;
+      try {
+        session = await management.create({ name: spec.name, prompt, cwd: workDirectory });
+      } catch (error) {
+        let cleanup = "";
+        if (created) {
+          try {
+            await removeWorktree(created);
+            cleanup = " Worktree e branch rimossi.";
+          } catch (cleanupError) {
+            cleanup = ` Pulizia fallita (${cleanupError.message}): rimuovi a mano ${created.worktree}.`;
+          }
+        }
+        throw new Error(`${error?.message || String(error)}${cleanup} (${CREATE_HINT})`);
+      }
+      workers.set(key, {
+        name: spec.name,
+        sessionId: session.sessionId,
+        cwd: workDirectory,
+        branch,
+        createdAt: Date.now(),
+      });
+      return `Worker '${spec.name}' creato (${session.sessionId.slice(0, 8)}) in ${workDirectory}${branch ? ` [${branch}]` : ""}. Riferirà con un messaggio 'REPORT:' a fine lavoro: /sms workers per lo stato.`;
+    } finally {
+      reserved.delete(key);
+    }
+  }
+
+  async function run(args) {
+    const { token, rest: afterSub } = takeToken(args);
+    const sub = (token ?? "help").toLowerCase();
+    const peer = () => getPeer();
+
+    switch (sub) {
+      case "list":
+      case "ls":
+        return formatSessions(await peer().listSessions({ includeCurrent: false }));
+      case "send":
+      case "notify": {
+        const { token: target, rest: message } = takeToken(afterSub);
+        if (!target || !message) return `Uso: /sms ${sub} <target> <messaggio>`;
+        const delivery = sub === "notify" ? "notify" : "prompt";
+        const result = await peer().sendMessage({ target, message, delivery });
+        return `Inviato a ${result.target.alias} (${delivery}), id ${result.messageId.slice(0, 8)}.`;
+      }
+      case "inbox": {
+        const { token: first } = takeToken(afterSub);
+        if (first?.toLowerCase() === "clear") {
+          return `Inbox svuotata (${await peer().clearInbox()} messaggi).`;
+        }
+        const limit = Number.parseInt(first, 10);
+        return formatInbox(await peer().readInbox({ limit: Number.isFinite(limit) ? limit : 10 }));
+      }
+      case "new":
+        return spawn(afterSub);
+      case "workers": {
+        const live = new Set((await peer().listSessions({ includeCurrent: false })).map((x) => x.sessionId));
+        return formatWorkers([...workers.values()], live, await peer().readInbox({ limit: 100 }));
+      }
+      case "close": {
+        const { token: name } = takeToken(afterSub);
+        if (!name) return "Uso: /sms close <nome>";
+        const key = name.toLowerCase();
+        let id = workers.get(key)?.sessionId;
+        if (!id) {
+          const sessions = await peer().listSessions({ includeCurrent: false });
+          id = sessions.find((x) => x.alias.toLowerCase() === key)?.sessionId;
+        }
+        if (!id) return `Nessuna sessione '${name}' trovata.`;
+        await management.close({ targetSessionId: id });
+        workers.delete(key);
+        return `Sessione '${name}' chiusa (cronologia conservata). Funziona solo per sessioni create da questa.`;
+      }
+      case "reply": {
+        const { token: idPrefix, rest: text } = takeToken(afterSub);
+        if (!idPrefix || !text) return "Uso: /sms reply <id> <testo>";
+        const matches = (await peer().readInbox({ limit: 100 })).filter((m) => m.id.startsWith(idPrefix));
+        if (matches.length !== 1) {
+          return matches.length ? `Id '${idPrefix}' ambiguo.` : `Nessun messaggio con id '${idPrefix}'.`;
+        }
+        const result = await peer().sendMessage({
+          target: matches[0].from.sessionId,
+          message: text,
+          delivery: "notify",
+          kind: "reply",
+          replyToMessageId: matches[0].id,
+          replyRequested: false,
+        });
+        return `Risposta inviata a ${result.target.alias}.`;
+      }
+      case "broadcast": {
+        if (!afterSub) return "Uso: /sms broadcast <messaggio>";
+        const targets = await peer().listSessions({ includeCurrent: false });
+        if (targets.length === 0) return "Nessun'altra sessione attiva.";
+        const results = await Promise.allSettled(
+          targets.map((t) => peer().sendMessage({ target: t.sessionId, message: afterSub, delivery: "notify" }))
+        );
+        return results
+          .map((r, i) =>
+            r.status === "fulfilled"
+              ? `${targets[i].alias}: ok`
+              : `${targets[i].alias}: ${r.reason?.message || r.reason}`
+          )
+          .join("\n");
+      }
+      case "wait": {
+        const { token: from, rest: seconds } = takeToken(afterSub);
+        if (!from) return "Uso: /sms wait <sessione> [secondi]";
+        const timeoutMs = (Number.parseInt(seconds, 10) || 60) * 1000;
+        await log(`In attesa di un messaggio da ${from} (max ${timeoutMs / 1000}s)...`);
+        const message = await peer().waitForMessage({ from, timeoutMs });
+        return message
+          ? `Da ${message.from.alias} (${message.kind}): ${message.message}`
+          : `Nessun messaggio da ${from} entro ${timeoutMs / 1000}s.`;
+      }
+      case "ping": {
+        const { token: target } = takeToken(afterSub);
+        if (!target) return "Uso: /sms ping <sessione>";
+        const result = await peer().ping(target);
+        return `${result.target.alias} risponde (${result.latencyMs} ms).`;
+      }
+      case "queue":
+        return formatQueue(queueState);
+      case "status": {
+        const identity = peer().identity();
+        const others = await peer().listSessions({ includeCurrent: false });
+        return [
+          `Alias: ${identity.alias}  (sessione ${identity.sessionId.slice(0, 8)})`,
+          `Altre sessioni attive: ${others.length}${others.length ? ` (${others.map((x) => x.alias).join(", ")})` : ""}`,
+          formatQueue(queueState),
+        ].join("\n");
+      }
+      case "alias": {
+        if (!afterSub) return `Alias corrente: ${peer().identity().alias}`;
+        const identity = await peer().setAlias(afterSub);
+        return `Alias impostato a '${identity.alias}'.`;
+      }
+      default:
+        return SMS_HELP;
+    }
+  }
+
+  return { run, workers };
+}
