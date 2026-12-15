@@ -9,7 +9,7 @@
   },
   "scripts": {
     "check": "node --check extensions/session-messenger/extension.mjs && node --check extensions/session-messenger/messenger-core.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test",
     "validate": "npm run check && npm test"
   },
   "license": "MIT"
