@@ -4,6 +4,18 @@ All notable changes are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `/sms` slash command: `list`, `send`, `notify`, `new`, `close`, `reply`, `broadcast`, `wait`, `ping`, `queue`, `status`, `inbox [clear]`, `alias`.
+- `ping` protocol request (authenticated, not stored in the inbox), `clearInbox` and `waitForMessage` in the core.
+
+### Fixed
+
+- Sends retry up to three times with backoff on transient failures (timeout, refused connection, reset), re-resolving the target's endpoint and token; retries are idempotent through the message ID.
+- Connect/response timeout raised to 5 s; registry staleness TTL raised to 90 s to tolerate stalled event loops.
+- Receiver sockets time out after 10 s, handle server errors without crashing, and serialize inbox writes.
+- Heartbeat no longer overlaps, recreates its directory, and cleans up temporary files; Windows rename races are retried.
+
 ## [0.2.2] - 2026-10-12
 
 ### Changed

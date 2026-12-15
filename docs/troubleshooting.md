@@ -25,7 +25,7 @@ Then target the exact alias. Session IDs and unique prefixes also work.
 
 ## A target disappears
 
-Registry entries expire after 45 seconds without a heartbeat. This prevents dead sessions and
+Registry entries expire after 90 seconds without a heartbeat. This prevents dead sessions and
 reused process IDs from remaining discoverable. Restart or resume the target Copilot session.
 
 ## Connection refused or endpoint not found

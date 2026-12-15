@@ -104,6 +104,30 @@ set to `false`.
 that do not require an agent response. Notification-only messages cannot request an automatic
 reply.
 
+## Slash command `/sms`
+
+The extension registers `/sms` for direct use from the prompt. Output appears in the session log.
+
+| Command | Description |
+|---|---|
+| `/sms list` | Other active sessions (alias, working folder, start time UTC) |
+| `/sms send <target> <message>` | Send with `prompt` delivery and automatic reply |
+| `/sms notify <target> <message>` | Send a notification only; the receiving agent does not act |
+| `/sms new <name> <task>` | Create a separate session in the current folder and give it a task |
+| `/sms close <name>` | Close a session created with `/sms new`; history is preserved |
+| `/sms reply <id> <text>` | Reply to an inbox message (id or unique prefix) |
+| `/sms broadcast <message>` | Notify every other active session |
+| `/sms wait <session> [seconds]` | Wait for a message from a session (default 60 s) |
+| `/sms ping <session>` | Check that a session answers and show the latency |
+| `/sms queue` | Delivery queue state of this session |
+| `/sms status` | Alias, active sessions and queue |
+| `/sms inbox [n]` / `/sms inbox clear` | Show or clear received messages |
+| `/sms alias [name]` | Show or set this session's alias |
+
+`/sms new` and `/sms close` use Copilot CLI's session management API and require
+`/settings sessionManagementTools.enabled on` (`create` and `close` are on by default).
+`/sms ping` needs the target to run the same extension version.
+
 ## Data and state
 
 Runtime state is stored below:
@@ -116,7 +140,7 @@ Runtime state is stored below:
 ```
 
 Socket endpoints are stored in the operating system's temporary directory. Session registry files
-are refreshed every 10 seconds and considered stale after 45 seconds.
+are refreshed every 10 seconds and considered stale after 90 seconds.
 
 The plugin does not transfer:
 

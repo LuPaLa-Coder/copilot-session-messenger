@@ -54,7 +54,7 @@ Keeping the transport independent makes it testable with ordinary Node.js proces
 4. It writes a private registry entry and refreshes it every 10 seconds.
 5. Other sessions read the registry to discover the peer.
 6. On shutdown, the endpoint and registry entry are removed.
-7. Entries older than 45 seconds are removed during discovery, even if their recorded PID was
+7. Entries older than 90 seconds are removed during discovery, even if their recorded PID was
    reused by an unrelated process.
 
 ## Address resolution

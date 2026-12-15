@@ -6,12 +6,31 @@ import path from "node:path";
 
 const PROTOCOL_VERSION = 1;
 const HEARTBEAT_INTERVAL_MS = 10_000;
-const REGISTRY_TTL_MS = 45_000;
-const CONNECT_TIMEOUT_MS = 3_000;
+const REGISTRY_TTL_MS = 90_000;
+const CONNECT_TIMEOUT_MS = 5_000;
+const SEND_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 250;
+const SERVER_SOCKET_TIMEOUT_MS = 10_000;
+const SEEN_MESSAGE_IDS = 500;
 const MAX_MESSAGE_BYTES = 32 * 1024;
 const MAX_WIRE_BYTES = 64 * 1024;
 const MAX_INBOX_BYTES = 1024 * 1024;
 const RETAINED_INBOX_MESSAGES = 200;
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const RETRYABLE_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOENT",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "EAGAIN",
+]);
+
+function isRetryable(error) {
+  return error?.retryable === true || RETRYABLE_CODES.has(error?.code);
+}
 
 function safeId(value) {
   return crypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
@@ -128,10 +147,24 @@ async function ensurePrivateDirectory(directory) {
 
 async function writeJsonAtomic(file, value) {
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 });
-  if (process.platform === "win32") await fs.rm(file, { force: true });
-  await fs.rename(temporary, file);
-  if (process.platform !== "win32") await fs.chmod(file, 0o600);
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    // Windows can reject rename while a reader holds the target open.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fs.rename(temporary, file);
+        break;
+      } catch (error) {
+        const transient = error?.code === "EPERM" || error?.code === "EBUSY" || error?.code === "EACCES";
+        if (!transient || attempt >= 4) throw error;
+        await delay(25 * (attempt + 1));
+      }
+    }
+    if (process.platform !== "win32") await fs.chmod(file, 0o600);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function readJson(file) {
@@ -242,7 +275,11 @@ function sendRequest(endpoint, request, timeoutMs = CONNECT_TIMEOUT_MS) {
     };
 
     const timer = setTimeout(
-      () => finish(new Error(`Timed out connecting to session after ${timeoutMs} ms.`)),
+      () => {
+        const error = new Error(`Timed out waiting for session after ${timeoutMs} ms.`);
+        error.retryable = true;
+        finish(error);
+      },
       timeoutMs
     );
 
@@ -266,7 +303,11 @@ function sendRequest(endpoint, request, timeoutMs = CONNECT_TIMEOUT_MS) {
     });
     socket.on("error", (error) => finish(error));
     socket.on("end", () => {
-      if (!settled) finish(new Error("Target closed the connection without a response."));
+      if (!settled) {
+        const error = new Error("Target closed the connection without a response.");
+        error.retryable = true;
+        finish(error);
+      }
     });
   });
 }
@@ -327,6 +368,7 @@ function parseInboundRequest(line, token, sessionId) {
     throw new Error("Authentication failed.");
   }
   if (request.to !== sessionId) throw new Error("Message addressed to a different session.");
+  if (request.type === "ping") return { ping: true };
 
   const delivery = normalizeDelivery(request.delivery);
   const replyOptions = normalizeReplyOptions({
@@ -378,6 +420,14 @@ export async function startPeer(options) {
   const token = crypto.randomBytes(32).toString("hex");
   const startedAt = new Date().toISOString();
   let stopped = false;
+  let inboxQueue = Promise.resolve();
+  const seenIds = new Map();
+  const writeInbox = (message) => {
+    const run = () => appendInbox(inboxFile, message);
+    const result = inboxQueue.then(run, run);
+    inboxQueue = result.catch(() => {});
+    return result;
+  };
 
   await Promise.all([
     ensurePrivateDirectory(sessionsDirectory),
@@ -412,6 +462,7 @@ export async function startPeer(options) {
 
   const server = net.createServer((socket) => {
     socket.setEncoding("utf8");
+    socket.setTimeout(SERVER_SOCKET_TIMEOUT_MS, () => socket.destroy());
     let received = "";
     let processing = false;
     let replied = false;
@@ -434,7 +485,19 @@ export async function startPeer(options) {
 
       try {
         const message = parseInboundRequest(received.slice(0, newline), token, sessionId);
-        await appendInbox(inboxFile, message);
+        if (message.ping) {
+          reply({ ok: true, pong: true });
+          return;
+        }
+        // Retried sends reuse the message id; acknowledge duplicates without redelivering.
+        const duplicate = seenIds.get(message.id);
+        if (duplicate) {
+          reply({ ok: true, messageId: message.id, receivedAt: duplicate });
+          return;
+        }
+        await writeInbox(message);
+        seenIds.set(message.id, message.receivedAt);
+        if (seenIds.size > SEEN_MESSAGE_IDS) seenIds.delete(seenIds.keys().next().value);
         reply({ ok: true, messageId: message.id, receivedAt: message.receivedAt });
         try {
           const delivery = options.onMessage?.(message);
@@ -448,6 +511,8 @@ export async function startPeer(options) {
     });
     socket.on("error", (error) => reportError(options.onError, error));
   });
+
+  server.on("error", (error) => reportError(options.onError, error));
 
   await new Promise((resolve, reject) => {
     const onError = (error) => {
@@ -471,14 +536,23 @@ export async function startPeer(options) {
     throw error;
   }
 
+  let heartbeatRunning = false;
   const heartbeat = setInterval(async () => {
-    if (followSessionName) {
-      const name = await readSessionName(copilotHome, sessionId);
-      if (name) alias = name;
+    if (heartbeatRunning || stopped) return;
+    heartbeatRunning = true;
+    try {
+      if (followSessionName) {
+        const name = await readSessionName(copilotHome, sessionId);
+        if (name) alias = name;
+      }
+      // Recreate the directory in case it was removed while the session was running.
+      await ensurePrivateDirectory(sessionsDirectory);
+      await writeJsonAtomic(registryFile, registryEntry());
+    } catch (error) {
+      reportError(options.onError, error);
+    } finally {
+      heartbeatRunning = false;
     }
-    writeJsonAtomic(registryFile, registryEntry()).catch((error) =>
-      reportError(options.onError, error)
-    );
   }, HEARTBEAT_INTERVAL_MS);
   heartbeat.unref?.();
 
@@ -498,8 +572,8 @@ export async function startPeer(options) {
     replyRequested,
     replyToMessageId,
   }) {
-    const entries = await readRegistryEntries(sessionsDirectory);
-    const recipient = resolveTarget(entries, target);
+    let entries = await readRegistryEntries(sessionsDirectory);
+    let recipient = resolveTarget(entries, target);
     const normalizedDelivery = normalizeDelivery(delivery);
     const replyOptions = normalizeReplyOptions({
       kind,
@@ -518,7 +592,25 @@ export async function startPeer(options) {
       delivery: normalizedDelivery,
       sentAt: new Date().toISOString(),
     };
-    const response = await sendRequest(recipient.endpoint, payload, options.connectTimeoutMs);
+    const attempts = options.sendAttempts ?? SEND_ATTEMPTS;
+    let response;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        response = await sendRequest(recipient.endpoint, payload, options.connectTimeoutMs);
+        break;
+      } catch (error) {
+        if (attempt >= attempts || !isRetryable(error)) throw error;
+        await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
+        // The target may have restarted with a new endpoint/token; re-resolve by session ID.
+        entries = await readRegistryEntries(sessionsDirectory);
+        const refreshed = entries.find((entry) => entry.sessionId === recipient.sessionId);
+        if (!refreshed) {
+          throw new Error(`Session '${recipient.alias}' is no longer active (${error.message}).`);
+        }
+        recipient = refreshed;
+        payload.token = recipient.token;
+      }
+    }
     return {
       messageId: response.messageId,
       receivedAt: response.receivedAt,
@@ -526,6 +618,43 @@ export async function startPeer(options) {
       delivery: payload.delivery,
       replyRequested: payload.replyRequested,
     };
+  }
+
+  async function ping(target) {
+    const entries = await readRegistryEntries(sessionsDirectory);
+    const recipient = resolveTarget(entries, target);
+    const started = Date.now();
+    await sendRequest(
+      recipient.endpoint,
+      { protocol: PROTOCOL_VERSION, type: "ping", token: recipient.token, to: recipient.sessionId },
+      options.connectTimeoutMs
+    );
+    return { target: publicSession(recipient, sessionId), latencyMs: Date.now() - started };
+  }
+
+  async function clearInbox() {
+    const run = async () => {
+      const before = (await readInboxFile(inboxFile, Number.MAX_SAFE_INTEGER)).length;
+      await fs.rm(inboxFile, { force: true });
+      return before;
+    };
+    const result = inboxQueue.then(run, run);
+    inboxQueue = result.catch(() => {});
+    return result;
+  }
+
+  async function waitForMessage({ from, sinceMs = Date.now(), timeoutMs = 60_000 } = {}) {
+    const entries = await readRegistryEntries(sessionsDirectory);
+    const source = resolveTarget(entries, from);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const match = (await readInboxFile(inboxFile, 100)).find(
+        (m) => m.from.sessionId === source.sessionId && Date.parse(m.receivedAt) >= sinceMs
+      );
+      if (match) return match;
+      if (Date.now() >= deadline) return null;
+      await delay(500);
+    }
   }
 
   async function setAlias(nextAlias) {
@@ -556,6 +685,9 @@ export async function startPeer(options) {
     listSessions,
     sendMessage,
     setAlias,
+    ping,
+    clearInbox,
+    waitForMessage,
     readInbox,
     stop,
   };

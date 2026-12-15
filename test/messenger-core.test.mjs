@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import net from "node:net";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -259,5 +261,269 @@ test("removes stale registry entries even when their pid is alive", async () => 
     const sessions = await alpha.listSessions();
     assert.equal(sessions.some((item) => item.alias === "stale"), false);
     await assert.rejects(fs.access(staleFile), /ENOENT/);
+  });
+});
+
+test("serializes concurrent sends into the inbox without loss", async () => {
+  await withPeers(async ({ alpha, beta, received }) => {
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        beta.sendMessage({ target: "alpha", message: `m${i}`, delivery: "notify" })
+      )
+    );
+    assert.equal(new Set(results.map((r) => r.messageId)).size, 20);
+    assert.equal((await alpha.readInbox({ limit: 100 })).length, 20);
+    assert.equal(received.length, 20);
+  });
+});
+
+test("fails fast with a clear error when the target is gone", async () => {
+  await withPeers(async ({ alpha, beta }) => {
+    await alpha.stop();
+    await assert.rejects(
+      beta.sendMessage({ target: "alpha", message: "hello", delivery: "notify" }),
+      /No active session|no longer active|ECONNREFUSED|ENOENT/
+    );
+  });
+});
+
+// Fake peer: registers a real registry entry backed by a scripted socket server.
+async function withFakePeer(root, socketDirectory, behave, run) {
+  const sessionId = `fake-${process.pid}-${Date.now()}-${Math.random()}`;
+  const id = crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
+  const endpoint =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\sm-fake-${id}`
+      : path.join(socketDirectory, `${id}.sock`);
+  const registryFile = path.join(root, "v1", "sessions", `${id}.json`);
+  const state = { connections: 0, sockets: [], registryFile };
+  const server = net.createServer((socket) => {
+    state.connections += 1;
+    state.sockets.push(socket);
+    socket.setEncoding("utf8");
+    let buffer = "";
+    socket.on("error", () => {});
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (!buffer.includes("\n")) return;
+      behave(state.connections, socket, JSON.parse(buffer.split("\n")[0]), state);
+    });
+  });
+  await new Promise((resolve) => server.listen(endpoint, resolve));
+  await fs.writeFile(
+    registryFile,
+    JSON.stringify({
+      protocol: 1,
+      sessionId,
+      alias: "fake",
+      cwd: root,
+      pid: process.pid,
+      endpoint,
+      token: "t".repeat(64),
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+  );
+  try {
+    await run(state);
+  } finally {
+    state.sockets.forEach((socket) => socket.destroy());
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+const ack = (socket, request) =>
+  socket.end(`${JSON.stringify({ ok: true, messageId: request.id, receivedAt: "now" })}\n`);
+
+test("retries a dropped connection and succeeds with the same message id", async () => {
+  await withPeers(async ({ beta, root, socketDirectory }) => {
+    const ids = [];
+    await withFakePeer(
+      root,
+      socketDirectory,
+      (n, socket, request) => {
+        ids.push(request.id);
+        if (n === 1) socket.destroy();
+        else ack(socket, request);
+      },
+      async (state) => {
+        const result = await beta.sendMessage({ target: "fake", message: "hi", delivery: "notify" });
+        assert.equal(state.connections, 2);
+        assert.equal(ids[0], ids[1]);
+        assert.equal(result.messageId, ids[0]);
+      }
+    );
+  });
+});
+
+test("gives up after the configured attempts on persistent drops", async () => {
+  await withPeers(async ({ root, socketDirectory }) => {
+    const sender = await startPeer({
+      sessionId: `sender-${process.pid}-${Math.random()}`,
+      alias: "sender",
+      cwd: root,
+      stateRoot: root,
+      socketDirectory,
+      sendAttempts: 3,
+    });
+    try {
+      await withFakePeer(root, socketDirectory, (n, socket) => socket.destroy(), async (state) => {
+        await assert.rejects(
+          sender.sendMessage({ target: "fake", message: "hi", delivery: "notify" }),
+          /closed the connection|ECONNRESET|EPIPE/
+        );
+        assert.equal(state.connections, 3);
+      });
+    } finally {
+      await sender.stop();
+    }
+  });
+});
+
+test("does not retry when the target rejects the request", async () => {
+  await withPeers(async ({ beta, root, socketDirectory }) => {
+    await withFakePeer(
+      root,
+      socketDirectory,
+      (n, socket) => socket.end(`${JSON.stringify({ ok: false, error: "Authentication failed." })}\n`),
+      async (state) => {
+        await assert.rejects(
+          beta.sendMessage({ target: "fake", message: "hi", delivery: "notify" }),
+          /Authentication failed/
+        );
+        assert.equal(state.connections, 1);
+      }
+    );
+  });
+});
+
+test("retries on response timeout, then reports a timeout", async () => {
+  await withPeers(async ({ root, socketDirectory }) => {
+    const sender = await startPeer({
+      sessionId: `sender-${process.pid}-${Math.random()}`,
+      alias: "sender",
+      cwd: root,
+      stateRoot: root,
+      socketDirectory,
+      connectTimeoutMs: 100,
+      sendAttempts: 2,
+    });
+    try {
+      await withFakePeer(root, socketDirectory, () => {}, async (state) => {
+        await assert.rejects(
+          sender.sendMessage({ target: "fake", message: "hi", delivery: "notify" }),
+          /Timed out/
+        );
+        assert.equal(state.connections, 2);
+      });
+    } finally {
+      await sender.stop();
+    }
+  });
+});
+
+test("reports the target as no longer active when it vanishes between attempts", async () => {
+  await withPeers(async ({ beta, root, socketDirectory }) => {
+    await withFakePeer(
+      root,
+      socketDirectory,
+      (n, socket, request, state) => {
+        fs.rm(state.registryFile, { force: true }).then(() => socket.destroy());
+      },
+      async (state) => {
+        await assert.rejects(
+          beta.sendMessage({ target: "fake", message: "hi", delivery: "notify" }),
+          /no longer active/
+        );
+        assert.equal(state.connections, 1);
+      }
+    );
+  });
+});
+
+test("acknowledges a duplicate message id without redelivering it", async () => {
+  const root = await makeTempRoot("sm-test-");
+  const socketDirectory = path.join(root, "sockets");
+  const received = [];
+  const sessionId = `dup-${process.pid}-${Math.random()}`;
+  const peer = await startPeer({
+    sessionId,
+    alias: "dup",
+    cwd: root,
+    stateRoot: root,
+    socketDirectory,
+    onMessage: (message) => received.push(message),
+  });
+  try {
+    const entry = JSON.parse(
+      await fs.readFile(
+        path.join(
+          root,
+          "v1",
+          "sessions",
+          `${crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}.json`
+        ),
+        "utf8"
+      )
+    );
+    const request = JSON.stringify({
+      protocol: 1,
+      token: entry.token,
+      id: "fixed-id",
+      kind: "message",
+      replyRequested: false,
+      from: { sessionId: "x", alias: "x", cwd: "" },
+      to: sessionId,
+      message: "once",
+      delivery: "notify",
+    });
+    const post = () =>
+      new Promise((resolve, reject) => {
+        const socket = net.createConnection(entry.endpoint);
+        let data = "";
+        socket.setEncoding("utf8");
+        socket.on("connect", () => socket.write(`${request}\n`));
+        socket.on("data", (chunk) => (data += chunk));
+        socket.on("end", () => resolve(JSON.parse(data)));
+        socket.on("error", reject);
+      });
+    const first = await post();
+    const second = await post();
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(second.receivedAt, first.receivedAt);
+    assert.equal(received.length, 1);
+    assert.equal((await peer.readInbox()).length, 1);
+  } finally {
+    await peer.stop();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ping reports latency without touching the inbox or delivery", async () => {
+  await withPeers(async ({ alpha, beta, received }) => {
+    const result = await beta.ping("alpha");
+    assert.equal(result.target.alias, "alpha");
+    assert.ok(result.latencyMs >= 0);
+    assert.equal(received.length, 0);
+    assert.equal((await alpha.readInbox()).length, 0);
+  });
+});
+
+test("clears the inbox and reports how many messages were removed", async () => {
+  await withPeers(async ({ alpha, beta }) => {
+    await beta.sendMessage({ target: "alpha", message: "a", delivery: "notify" });
+    await beta.sendMessage({ target: "alpha", message: "b", delivery: "notify" });
+    assert.equal(await alpha.clearInbox(), 2);
+    assert.equal((await alpha.readInbox()).length, 0);
+  });
+});
+
+test("waitForMessage returns a later message and times out otherwise", async () => {
+  await withPeers(async ({ alpha, beta }) => {
+    assert.equal(await alpha.waitForMessage({ from: "beta", timeoutMs: 200 }), null);
+    const pending = alpha.waitForMessage({ from: "beta", timeoutMs: 5_000 });
+    await beta.sendMessage({ target: "alpha", message: "ready", delivery: "notify" });
+    assert.equal((await pending).message, "ready");
   });
 });
