@@ -12,7 +12,7 @@ All notable changes are documented in this file.
 
 ### Fixed
 
-- `/sms workers` marks a worker as reported only after a message starting with `REPORT:` (the worker prompt asks for it); progress notes no longer count.
+- `/sms workers` marks a worker as reported only after a message starting with `REPORT:` (the worker prompt asks for it); progress notes no longer count; "Report:" and "Report <worker>:" (also in bold or quoted) are accepted, other progress notes are not.
 - `/sms new` reserves the worker name atomically (no duplicate on concurrent calls) and rolls back a freshly created worktree and branch when session creation fails; a pre-existing branch is kept.
 - Automatic reply truncation no longer splits multibyte characters.
 - `/sms` arguments (`send`, `reply`, `close`, `wait`, `ping`) accept quoted values like `/sms new`.

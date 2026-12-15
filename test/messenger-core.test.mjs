@@ -951,6 +951,12 @@ test("a worker counts as reported only after a REPORT: message", () => {
   assert.match(formatWorkers(workers, live, [msg("progress 50%")]), /in corso/);
   assert.match(formatWorkers(workers, live, [msg("REPORT: done"), msg("progress")]), /ha riferito/);
   assert.match(formatWorkers(workers, new Set(), [msg("progress")]), /non attivo/);
+  for (const text of ["Report: done", "Report w: done", "**REPORT**: done", "> report: ok"]) {
+    assert.match(formatWorkers(workers, live, [msg(text)]), /ha riferito/, text);
+  }
+  for (const text of ["Report progress: 50%", "reporting: x", "see report: later", "Report w2: done"]) {
+    assert.match(formatWorkers(workers, live, [msg(text)]), /in corso/, text);
+  }
   assert.match(formatWorkers([], live, []), /Nessun worker/);
 });
 

@@ -742,7 +742,8 @@ export function buildWorkerPrompt({ name, task, coordinator, cwd, branch }) {
     task,
     "",
     "When you finish, or if you are blocked, send ONE final report to the coordinator.",
-    "Start the report with the exact prefix 'REPORT:'. Earlier progress notes must not use it.",
+    "The report message MUST begin with the literal text 'REPORT:' (for example 'REPORT: done, 3 files changed').",
+    "Earlier progress notes must not start with it.",
     `Use the session_messenger_send tool (target "${coordinator.alias}", delivery "notify"); if it is`,
     "not callable, find it with the tool search first. If it is still unavailable, use",
     `send_session_message with session_id "${coordinator.sessionId}".`,
@@ -839,7 +840,12 @@ export function createDeliveryQueue() {
   return { enqueue, state };
 }
 
-const isReport = (message) => /^\s*REPORT:/i.test(message.message);
+// Accepts "REPORT:", "Report: ..." and "Report <worker>:", optionally wrapped in markdown marks.
+function isReport(message, workerName) {
+  const name = String(workerName ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^[\\s*_\`#>-]*report(?:\\s+${name})?[\\s*_\`]*:`, "i");
+  return pattern.test(message.message);
+}
 
 function renderTable(header, rows) {
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
@@ -873,7 +879,7 @@ export function formatWorkers(workers, liveSessionIds, inbox) {
     const last = fromWorker[0];
     const state = !liveSessionIds.has(w.sessionId)
       ? "non attivo"
-      : fromWorker.some(isReport)
+      : fromWorker.some((m) => isReport(m, w.name))
         ? "ha riferito"
         : "in corso";
     return [w.name, state, w.branch ?? "-", last ? last.receivedAt.slice(11, 16) : "-", w.cwd];
