@@ -23,7 +23,7 @@ sessions; it only provides a communication channel among sessions that already l
 
 ### Extension adapter
 
-`extensions/session-messenger/extension.mjs` integrates with Copilot CLI:
+`com.github.copilot/extensions/session-messenger/extension.mjs` integrates with Copilot CLI:
 
 - registers the four agent tools;
 - displays incoming messages with `session.log()`;
@@ -34,7 +34,7 @@ sessions; it only provides a communication channel among sessions that already l
 
 ### Transport core
 
-`extensions/session-messenger/messenger-core.mjs` is independent of the Copilot SDK and handles:
+`com.github.copilot/extensions/session-messenger/messenger-core.mjs` is independent of the Copilot SDK and handles:
 
 - session registration and discovery;
 - aliases;

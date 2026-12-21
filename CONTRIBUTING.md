@@ -11,12 +11,12 @@ npm run validate
 ## Repository layout
 
 ```text
-extensions/session-messenger/  Copilot CLI extension and transport core
-test/                          Node.js tests
-docs/                          Architecture, protocol and operational documentation
-.github/plugin/                Copilot plugin marketplace manifest
-.github/workflows/             Continuous integration
-scripts/                       User-scoped local installation
+com.github.copilot/extensions/session-messenger/  Copilot CLI extension and transport core
+test/                                             Node.js tests
+docs/                                             Architecture, protocol and operational documentation
+.github/plugin/                                   Copilot plugin marketplace manifest
+.github/workflows/                                Continuous integration
+scripts/                                          User-scoped local installation
 ```
 
 ## Change requirements

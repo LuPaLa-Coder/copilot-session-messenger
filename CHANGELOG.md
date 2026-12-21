@@ -12,6 +12,7 @@ All notable changes are documented in this file.
 
 ### Fixed
 
+- Plugin installation now loads the extension: it moved to `com.github.copilot/extensions/session-messenger/`, the only location Copilot CLI reads for Agent Plugins spec plugins; the unused `extensions` field was removed from `plugin.json`. The local install scripts copy from the new path.
 - `/sms workers` marks a worker as reported only after a message starting with `REPORT:` (the worker prompt asks for it); progress notes no longer count; "Report:" and "Report <worker>:" (also in bold or quoted) are accepted, other progress notes are not.
 - `/sms new` reserves the worker name atomically (no duplicate on concurrent calls) and rolls back a freshly created worktree and branch when session creation fails; a pre-existing branch is kept.
 - Automatic reply truncation no longer splits multibyte characters.

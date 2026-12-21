@@ -44,7 +44,8 @@ CLI after installation. When developing inside Copilot CLI, use the extension re
 after changing the files.
 
 Do not also create a project-scoped extension with the same name. Copilot CLI loads user and
-project extensions independently, and duplicate global tool names cause one copy to fail.
+project extensions independently, and duplicate global tool names cause one copy to fail. The same
+applies to a user-scoped copy next to the plugin: use either `install-local` or the plugin, not both.
 
 ### Install after publishing this repository
 
@@ -61,7 +62,10 @@ copilot plugin marketplace add LuPaLa-Coder/copilot-session-messenger
 copilot plugin install session-messenger@copilot-session-messenger
 ```
 
-The marketplace definition is included at `.github/plugin/marketplace.json`.
+The marketplace definition is included at `.github/plugin/marketplace.json`. The extension lives in
+`com.github.copilot/extensions/session-messenger/`, where Copilot CLI looks for extensions of Agent
+Plugins spec plugins. After updating the plugin, reload extensions (twice if the first reload does
+not show it) or restart Copilot CLI.
 
 ## Quick start
 

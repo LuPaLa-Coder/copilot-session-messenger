@@ -13,12 +13,5 @@
     "messaging",
     "multi-agent",
     "coordination"
-  ],
-  "extensions": {
-    "com.github.awesome-copilot": {
-      "extensions": [
-        "./extensions/session-messenger"
-      ]
-    }
-  }
+  ]
 }

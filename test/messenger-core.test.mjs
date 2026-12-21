@@ -19,7 +19,7 @@ import {
   parseSpawnArgs,
   takeToken,
   startPeer,
-} from "../extensions/session-messenger/messenger-core.mjs";
+} from "../com.github.copilot/extensions/session-messenger/messenger-core.mjs";
 
 // Short base path: macOS tmpdir() would exceed the Unix socket path limit.
 function makeTempRoot(prefix) {
