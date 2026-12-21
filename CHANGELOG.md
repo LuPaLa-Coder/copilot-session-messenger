@@ -4,6 +4,8 @@ All notable changes are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
 
 - `/sms` slash command: `list`, `send`, `notify`, `new`, `close`, `reply`, `broadcast`, `wait`, `ping`, `queue`, `status`, `inbox [clear]`, `alias`.
