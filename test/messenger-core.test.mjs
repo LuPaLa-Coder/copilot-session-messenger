@@ -976,7 +976,7 @@ function makeController(overrides = {}) {
       calls.create.push(request);
       return { sessionId: `sess-${calls.create.length}-0000` };
     }),
-    close: async (request) => { calls.close.push(request); },
+    close: overrides.close ?? (async (request) => { calls.close.push(request); }),
   };
   const sms = createSmsController({
     getPeer: () => peer, log: async () => {}, management, cwd: () => overrides.cwd ?? process.cwd(),
@@ -1049,6 +1049,24 @@ test("/sms close clears the worker, falls back to alias lookup, and reports unkn
   assert.equal(calls.close[1].targetSessionId, "other-id");
   assert.match(await sms.run("close ghost"), /Nessuna sessione/);
   assert.equal(calls.close.length, 2);
+});
+
+test("/sms close forgets a worker whose session is gone and frees its name", async () => {
+  const { sms } = makeController({ close: async () => { throw new Error("Session not found"); } });
+  await sms.run("new w1 task");
+  assert.match(await sms.run("close w1"), /Session not found.*non risulta attiva/);
+  assert.equal(sms.workers.size, 0);
+  assert.match(await sms.run("new w1 again"), /creato/);
+});
+
+test("/sms close keeps a worker that is still active when closing fails", async () => {
+  const { sms } = makeController({
+    sessions: [{ alias: "w1", sessionId: "sess-1-0000" }],
+    close: async () => { throw new Error("disabled"); },
+  });
+  await sms.run("new w1 task");
+  await assert.rejects(sms.run("close w1"), /disabled/);
+  assert.equal(sms.workers.size, 1);
 });
 
 test("/sms reply resolves ids by prefix and rejects ambiguous or unknown ones", async () => {

@@ -1029,7 +1029,14 @@ export function createSmsController({
           id = sessions.find((x) => x.alias.toLowerCase() === key)?.sessionId;
         }
         if (!id) return `Nessuna sessione '${name}' trovata.`;
-        await management.close({ targetSessionId: id });
+        try {
+          await management.close({ targetSessionId: id });
+        } catch (error) {
+          const live = await peer().listSessions({ includeCurrent: false });
+          if (!workers.has(key) || live.some((x) => x.sessionId === id)) throw error;
+          workers.delete(key);
+          return `Chiusura non riuscita (${error?.message || String(error)}): la sessione '${name}' non risulta attiva, rimossa dall'elenco dei worker.`;
+        }
         workers.delete(key);
         return `Sessione '${name}' chiusa (cronologia conservata). Funziona solo per sessioni create da questa.`;
       }
