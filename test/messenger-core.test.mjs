@@ -477,7 +477,7 @@ test("acknowledges a duplicate message id without redelivering it", async () => 
         "utf8"
       )
     );
-    const request = JSON.stringify({
+    let request = JSON.stringify({
       protocol: 1,
       token: entry.token,
       id: "fixed-id",
@@ -505,6 +505,14 @@ test("acknowledges a duplicate message id without redelivering it", async () => 
     assert.equal(second.receivedAt, first.receivedAt);
     assert.equal(received.length, 1);
     assert.equal((await peer.readInbox()).length, 1);
+
+    // A retry can arrive while the first delivery is still being written.
+    request = request.replace("fixed-id", "racing-id");
+    const [left, right] = await Promise.all([post(), post()]);
+    assert.equal(left.ok, true);
+    assert.equal(right.receivedAt, left.receivedAt);
+    assert.equal(received.length, 2);
+    assert.equal((await peer.readInbox()).length, 2);
   } finally {
     await peer.stop();
     await fs.rm(root, { recursive: true, force: true });
