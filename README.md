@@ -4,6 +4,17 @@ Cross-session messaging for GitHub Copilot CLI. The plugin discovers other activ
 owned by the same operating-system user and exchanges plain-text coordination messages without
 copying conversation history or files.
 
+> [!IMPORTANT]
+> After installing, run these two commands inside Copilot CLI and restart every open session.
+> Without them the plugin is installed but cannot be used:
+>
+> ```text
+> /settings experimental on
+> /settings sessionManagementTools.enabled on
+> ```
+>
+> Details in [Enable the extension](#enable-the-extension).
+
 The design mirrors the useful part of Claude Code cross-session messaging:
 
 - discover reachable sessions;
@@ -87,7 +98,8 @@ is running, the timeline shows `Session messenger ready as '<alias>'`. If it doe
 
 ## Quick start
 
-Open two Copilot CLI sessions after installing the plugin.
+Run the two commands in [Enable the extension](#enable-the-extension), then open two Copilot CLI
+sessions.
 
 In the first session:
 
