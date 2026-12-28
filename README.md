@@ -19,7 +19,8 @@ of scope for version `0.3.0`.
 
 ## Requirements
 
-- GitHub Copilot CLI with extension support.
+- GitHub Copilot CLI with extension support and the settings described in
+  [Enable the extension](#enable-the-extension).
 - Node.js 20 or later only for running this repository's tests. The extension SDK itself is
   provided by Copilot CLI at runtime.
 
@@ -47,15 +48,9 @@ Do not also create a project-scoped extension with the same name. Copilot CLI lo
 project extensions independently, and duplicate global tool names cause one copy to fail. The same
 applies to a user-scoped copy next to the plugin: use either `install-local` or the plugin, not both.
 
-### Install after publishing this repository
+### Install from GitHub
 
-Install directly from GitHub:
-
-```bash
-copilot plugin install LuPaLa-Coder/copilot-session-messenger
-```
-
-Or register it as a marketplace and install by plugin name:
+Register the marketplace and install by plugin name:
 
 ```bash
 copilot plugin marketplace add LuPaLa-Coder/copilot-session-messenger
@@ -66,6 +61,29 @@ The marketplace definition is included at `.github/plugin/marketplace.json`. The
 `com.github.copilot/extensions/session-messenger/`, where Copilot CLI looks for extensions of Agent
 Plugins spec plugins. After updating the plugin, reload extensions (twice if the first reload does
 not show it) or restart Copilot CLI.
+
+Copilot CLI has deprecated direct installs such as
+`copilot plugin install LuPaLa-Coder/copilot-session-messenger`; use the marketplace instead.
+
+### Enable the extension
+
+Installing the plugin is not enough: Copilot CLI starts extensions only in experimental mode. Run
+these once inside Copilot CLI, then restart every open session:
+
+```text
+/settings experimental on
+/settings sessionManagementTools.enabled on
+```
+
+| Setting | Needed for |
+|---|---|
+| `experimental` | Everything. Without it the extension never starts and `/sms` does not exist |
+| `sessionManagementTools.enabled` | `/sms new` and `/sms close` |
+
+At the next start Copilot CLI asks `Launch extension "session-messenger"?`: choose
+**Yes, and always allow** to avoid being asked again in that repository or folder. When the extension
+is running, the timeline shows `Session messenger ready as '<alias>'`. If it does not, check
+`/extensions` and `/extensions manage`.
 
 ## Quick start
 
