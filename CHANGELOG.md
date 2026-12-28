@@ -4,6 +4,19 @@ All notable changes are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Changed
+
+- The wire frame limit is now 256 KiB instead of 64 KiB. Sessions running 0.3.0 or earlier still reject frames over 64 KiB, so update every session to benefit.
+- CI also runs on Node.js 24, with read-only permissions and a job timeout.
+
+### Fixed
+
+- Messages within the 32 KiB limit are no longer rejected when JSON escaping (for example ANSI colour codes) makes the frame much larger.
+- A retry that arrives while the first copy is still being written to the inbox no longer delivers the message twice.
+- `/sms close` forgets a worker whose session is no longer active, freeing its name, and still shows the original error; if the session is active, the worker is kept.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
