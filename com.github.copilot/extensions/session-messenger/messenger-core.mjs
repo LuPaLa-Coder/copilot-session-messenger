@@ -493,11 +493,18 @@ export async function startPeer(options) {
         // Retried sends reuse the message id; acknowledge duplicates without redelivering.
         const duplicate = seenIds.get(message.id);
         if (duplicate) {
-          reply({ ok: true, messageId: message.id, receivedAt: duplicate });
+          reply({ ok: true, messageId: message.id, receivedAt: await duplicate });
           return;
         }
-        await writeInbox(message);
-        seenIds.set(message.id, message.receivedAt);
+        // Registered before the write completes: a retry may arrive in the meantime.
+        const stored = writeInbox(message).then(() => message.receivedAt);
+        seenIds.set(message.id, stored);
+        try {
+          await stored;
+        } catch (error) {
+          seenIds.delete(message.id);
+          throw error;
+        }
         if (seenIds.size > SEEN_MESSAGE_IDS) seenIds.delete(seenIds.keys().next().value);
         reply({ ok: true, messageId: message.id, receivedAt: message.receivedAt });
         try {
