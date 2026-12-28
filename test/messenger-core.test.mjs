@@ -859,6 +859,15 @@ test("rejects oversized requests on the server side", async () => {
   });
 });
 
+test("accepts a maximum-size message whose JSON escaping expands it", async () => {
+  await withPeers(async ({ alpha, beta }) => {
+    // Escape characters take six bytes each once serialized (\\u001b).
+    const message = `${"\u001b".repeat(limits.maxMessageBytes - 1)}x`;
+    await beta.sendMessage({ target: "alpha", message, delivery: "notify" });
+    assert.equal((await alpha.readInbox({ limit: 1 }))[0].message, message);
+  });
+});
+
 test("rotates the inbox past 1 MB keeping the newest messages", async () => {
   await withPeers(async ({ alpha, beta, root }) => {
     const filler = "x".repeat(5_000);

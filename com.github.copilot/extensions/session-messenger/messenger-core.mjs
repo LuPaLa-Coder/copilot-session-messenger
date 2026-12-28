@@ -14,7 +14,8 @@ const RETRY_BASE_DELAY_MS = 250;
 const SERVER_SOCKET_TIMEOUT_MS = 10_000;
 const SEEN_MESSAGE_IDS = 500;
 const MAX_MESSAGE_BYTES = 32 * 1024;
-const MAX_WIRE_BYTES = 64 * 1024;
+// JSON escaping can expand a message up to six times (\u001b for one byte), plus metadata.
+const MAX_WIRE_BYTES = 256 * 1024;
 const MAX_INBOX_BYTES = 1024 * 1024;
 const RETAINED_INBOX_MESSAGES = 200;
 
