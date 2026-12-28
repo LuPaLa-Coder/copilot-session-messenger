@@ -5,7 +5,8 @@
 - Unix-like systems: Unix domain socket.
 - Windows: named pipe.
 - Framing: one UTF-8 JSON object followed by `\n`.
-- Maximum request or response size: 64 KiB.
+- Maximum request or response size: 256 KiB, so that a 32 KiB message still fits after JSON escaping. Versions up
+  to 0.3.0 accept 64 KiB and reject larger frames.
 - Protocol version: `1`.
 
 ## Registry entry

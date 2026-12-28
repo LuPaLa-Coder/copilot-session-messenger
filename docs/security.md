@@ -2,7 +2,7 @@
 
 ## Trust boundary
 
-Version `0.1.0` is designed for sessions owned by the same local operating-system user. It is not a
+The current version is designed for sessions owned by the same local operating-system user. It is not a
 multi-user chat system and does not provide an authorization model among different human users.
 
 The principal security goals are:
@@ -31,7 +31,7 @@ between different processes running as that same operating-system user.
 ### Bounded inputs
 
 - messages: 32 KiB;
-- wire frames: 64 KiB;
+- wire frames: 256 KiB;
 - inbox: rotates after 1 MiB and retains the latest 200 entries;
 - inbox reads: at most 100 entries.
 
