@@ -167,8 +167,8 @@ No npm dependencies are required.
 npm run validate
 ```
 
-The validation command runs syntax checks followed by the Node test suite. CI exercises Node.js 20
-and 22 on Linux, macOS and Windows.
+The validation command runs syntax checks followed by the Node test suite. CI exercises Node.js 20,
+22 and 24 on Linux, macOS and Windows.
 
 ## Documentation
 
